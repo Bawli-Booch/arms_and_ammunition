@@ -268,6 +268,23 @@ def csv_download(frame: pd.DataFrame, filename: str, label: str = "Download CSV"
     )
 
 
+def weapon_report_key(row) -> str:
+    return f"{str(row.get('UIN', '')).strip()}|{str(row.get('Weapon Number', '')).strip()}|{str(row.get('Weapon', '')).strip()}"
+
+
+def verification_display(report: dict):
+    status = str(report.get("status", "Pending") or "Pending")
+    icon = {"Verified": "🟢", "Discrepancy": "🔴", "Under Review": "🟠", "Pending": "🟡", "Not Available": "⚪"}.get(status, "⚪")
+    return f"{icon} {status}"
+
+
+def safe_int(value, default=0):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
 # ------------------------------ Session state -------------------------------
 defaults = {
     "role": "District Admin",
@@ -281,6 +298,9 @@ defaults = {
     "selected_uin": "",
     "selected_transaction": "",
     "selected_shop": "",
+    "selected_weapon": "",
+    "shop_additions": [],
+    "show_shop_report": False,
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -319,6 +339,11 @@ else:
     shops_all = empty_df(["Shop ID", "Shop Name", "Police Station"])
     sales_all = empty_df(["Transaction ID", "Shop ID", "Shop Name", "Date", "UIN", "Name", "Thana", "Quantity", "Ammunition Type"])
     st.sidebar.info("No workbook loaded. Upload the demo Excel to populate tables and charts.")
+
+# Newly entered shops are available throughout this preview session.
+if st.session_state.shop_additions:
+    additions_df = pd.DataFrame(st.session_state.shop_additions)
+    shops_all = pd.concat([shops_all, additions_df], ignore_index=True).fillna("")
 
 st.sidebar.divider()
 st.sidebar.markdown("### Filters")
@@ -369,7 +394,7 @@ with header_right:
 st.divider()
 
 nav = [
-    "Dashboard", "Arms Master", "Shop Management", "Ammunition Sales",
+    "Dashboard", "Arms Master", "Weapon Details", "Shop Management", "Ammunition Sales",
     "Transaction Verification", "Physical Verification", "Discrepancies",
     "Approval Queue", "Reports & Audit",
 ]
@@ -428,17 +453,100 @@ elif page == "Arms Master":
         for col in searchable:
             mask |= view[col].astype(str).str.contains(q.strip(), case=False, na=False, regex=False)
         view = view[mask]
-    display_cols = [c for c in ["UIN", "Application Name", "Police Station", "halka chowki", "beat", "Weapon Number", "Weapon", "Valid Up To", "Contact No."] if c in view]
-    st.caption(f"{len(view):,} records")
+
+    # Add current physical-verification status and date to every weapon row.
+    if not view.empty:
+        view["Verification Status"] = view.apply(
+            lambda r: verification_display(st.session_state.physical_reports.get(weapon_report_key(r), {})), axis=1
+        )
+        view["Verification Date"] = view.apply(
+            lambda r: st.session_state.physical_reports.get(weapon_report_key(r), {}).get("verified_on", "—"), axis=1
+        )
+
+    display_cols = [c for c in [
+        "UIN", "Application Name", "Police Station", "halka chowki", "beat",
+        "Weapon Number", "Weapon", "Valid Up To", "Contact No.",
+        "Verification Status", "Verification Date"
+    ] if c in view]
+    st.caption(f"{len(view):,} weapon / licence records")
     st.dataframe(view[display_cols] if display_cols else view, use_container_width=True, hide_index=True)
+
     if not view.empty and "UIN" in view:
-        selected_uin = st.selectbox("Open licence / weapon record", view["UIN"].astype(str).drop_duplicates().tolist())
-        if st.button("View details", type="primary"):
-            st.session_state.selected_uin = selected_uin
+        weapon_options = []
+        row_lookup = {}
+        for _, r in view.iterrows():
+            key = weapon_report_key(r)
+            label = f"{r.get('UIN','')} | {r.get('Weapon Number','No serial')} | {r.get('Weapon','Weapon type unknown')}"
+            weapon_options.append(label)
+            row_lookup[label] = key
+        selected_label = st.selectbox("Select a weapon to open complete details", weapon_options)
+        c1, c2 = st.columns(2)
+        if c1.button("Open full weapon details", type="primary", use_container_width=True):
+            st.session_state.selected_weapon = row_lookup[selected_label]
+            st.session_state.page = "Weapon Details"
+            st.rerun()
+        if c2.button("Open physical verification", use_container_width=True):
+            selected_row = view[view.apply(lambda r: weapon_report_key(r) == row_lookup[selected_label], axis=1)].iloc[0]
+            st.session_state.selected_uin = str(selected_row.get("UIN", ""))
+            st.session_state.selected_weapon = row_lookup[selected_label]
             st.session_state.page = "Physical Verification"
             st.rerun()
+
     if not view.empty:
         csv_download(view, "arms_master_filtered.csv", "Download filtered arms list")
+
+
+# ------------------------------ Weapon Details -------------------------------
+elif page == "Weapon Details":
+    st.subheader("Complete weapon / licence details")
+    if arms.empty:
+        st.info("No arms master records are available.")
+    else:
+        weapon_rows = arms.copy()
+        labels = []
+        lookup = {}
+        for _, r in weapon_rows.iterrows():
+            key = weapon_report_key(r)
+            label = f"{r.get('UIN','')} | {r.get('Weapon Number','No serial')} | {r.get('Weapon','Weapon type unknown')}"
+            labels.append(label)
+            lookup[label] = key
+        current_key = st.session_state.selected_weapon
+        default_label = next((x for x in labels if lookup[x] == current_key), labels[0])
+        selected_label = st.selectbox("Choose licence / weapon", labels, index=labels.index(default_label))
+        selected_key = lookup[selected_label]
+        st.session_state.selected_weapon = selected_key
+        selected_row = weapon_rows[weapon_rows.apply(lambda r: weapon_report_key(r) == selected_key, axis=1)].iloc[0]
+
+        left, right = st.columns([2, 1])
+        with left:
+            st.markdown("#### Registered details")
+            details = pd.DataFrame({
+                "Field": [str(c) for c in selected_row.index],
+                "Registered value": [str(selected_row.get(c, "")) for c in selected_row.index],
+            })
+            st.dataframe(details, use_container_width=True, hide_index=True, height=560)
+        with right:
+            st.markdown("#### Verification status")
+            report = st.session_state.physical_reports.get(selected_key, {})
+            st.write(verification_display(report))
+            st.write(f"**Verification date:** {report.get('verified_on', 'Not yet verified')}")
+            if report:
+                st.write(f"**Ammunition as per licence:** {report.get('licensed_ammunition', '—')}")
+                st.write(f"**Physical rounds counted:** {report.get('physical_rounds', '—')}")
+                st.write(f"**Rounds used:** {report.get('used_rounds', '—')}")
+                st.write(f"**Total accounted:** {report.get('total_accounted', '—')}")
+                st.write(f"**Remarks:** {report.get('remarks', '')}")
+            if st.button("Go to physical verification", type="primary", use_container_width=True):
+                st.session_state.selected_uin = str(selected_row.get("UIN", ""))
+                st.session_state.page = "Physical Verification"
+                st.rerun()
+
+        st.markdown("#### Ammunition transactions linked to this licence")
+        linked = sales_all[safe_series(sales_all, "UIN") == str(selected_row.get("UIN", ""))].copy()
+        if not linked.empty:
+            st.dataframe(linked, use_container_width=True, hide_index=True)
+        else:
+            st.info("No ammunition transactions are linked to this UIN.")
 
 
 # ------------------------------ Shop Management -----------------------------
@@ -446,14 +554,136 @@ elif page == "Shop Management":
     st.subheader("Arms shop management")
     st.markdown("#### Shop register")
     st.dataframe(shops, use_container_width=True, hide_index=True)
-    if not shops.empty and "Shop ID" in shops:
-        shop_ids = shops["Shop ID"].astype(str).tolist()
-        shop_id = st.selectbox("Select shop for inspection", shop_ids)
-        shop_row = shops[shops["Shop ID"].astype(str) == shop_id].iloc[0]
-        st.markdown("#### Shop details")
-        st.write(" · ".join([str(shop_row.get(c, "")) for c in ["Shop Name", "Address", "Owner Name", "Police Station"] if str(shop_row.get(c, "")).strip()]))
+
+    shop_ids = safe_series(shops, "Shop ID").tolist() if not shops.empty else []
+    shop_ids = [x for x in shop_ids if x.strip()]
+    shop_ids = list(dict.fromkeys(shop_ids))
+    shop_options = shop_ids + ["__OTHER__"]
+
+    if not shop_options:
+        shop_options = ["__OTHER__"]
+    shop_choice = st.selectbox(
+        "Select existing shop",
+        shop_options,
+        index=shop_options.index(st.session_state.selected_shop) if st.session_state.selected_shop in shop_options else 0,
+        format_func=lambda x: "Other — add a new shop" if x == "__OTHER__" else (
+            f"{shops.loc[shops['Shop ID'].astype(str) == x, 'Shop Name'].iloc[0]} ({x})"
+            if not shops.empty and "Shop Name" in shops and (shops["Shop ID"].astype(str) == x).any() else x
+        ),
+    )
+
+    if shop_choice == "__OTHER__":
+        st.markdown("#### Add a shop")
+        st.caption("Select Other to enter a shop not already present in the Shop Master. It will be available in this preview session.")
+        with st.form("add_shop_form"):
+            c1, c2 = st.columns(2)
+            new_shop_id = c1.text_input("Shop ID")
+            new_shop_name = c2.text_input("Shop name")
+            new_address = c1.text_input("Shop address")
+            new_thana = c2.text_input("Police station")
+            new_licence = c1.text_input("Shop licence number")
+            new_valid = c2.text_input("Licence valid date")
+            new_owner = c1.text_input("Owner name")
+            new_owner_address = c2.text_input("Owner address")
+            new_mobile = c1.text_input("Mobile number")
+            new_aadhaar = c2.text_input("Aadhaar number (demo only)")
+            new_district = c1.text_input("District ID")
+            add_shop = st.form_submit_button("Add shop to session", type="primary")
+        if add_shop:
+            if not new_shop_id.strip() or not new_shop_name.strip():
+                st.error("Shop ID and shop name are required.")
+            elif new_shop_id.strip() in shop_ids:
+                st.error("This Shop ID already exists. Select it from the existing shop list.")
+            else:
+                st.session_state.shop_additions.append({
+                    "Shop ID": new_shop_id.strip(), "Shop Name": new_shop_name.strip(),
+                    "Address": new_address.strip(), "Police Station": new_thana.strip(),
+                    "Shop Licence No.": new_licence.strip(), "Valid Date": new_valid.strip(),
+                    "Owner Name": new_owner.strip(), "Owner Address": new_owner_address.strip(),
+                    "Mobile No.": new_mobile.strip(), "Aadhaar No.": new_aadhaar.strip(),
+                    "Data Type": "Session entry", "District ID": new_district.strip(),
+                })
+                st.session_state.selected_shop = new_shop_id.strip()
+                st.success("Shop added to the current preview session.")
+                st.rerun()
+    else:
+        st.session_state.selected_shop = shop_choice
+        shop_rows = shops[shops["Shop ID"].astype(str) == shop_choice] if "Shop ID" in shops else pd.DataFrame()
+        if not shop_rows.empty:
+            shop_row = shop_rows.iloc[0]
+            st.markdown("#### Shop details")
+            basic_cols = [c for c in ["Shop ID", "Shop Name", "Address", "Police Station", "Shop Licence No.", "Valid Date", "Owner Name", "Owner Address", "Mobile No."] if c in shop_row.index]
+            basic = pd.DataFrame({"Field": basic_cols, "Details": [str(shop_row.get(c, "")) for c in basic_cols]})
+            st.dataframe(basic, use_container_width=True, hide_index=True)
+
+            shop_sales = sales_all.copy()
+            if "Shop ID" in shop_sales:
+                shop_sales = shop_sales[shop_sales["Shop ID"].astype(str) == shop_choice]
+            elif "Shop Name" in shop_sales:
+                shop_sales = shop_sales[safe_series(shop_sales, "Shop Name") == str(shop_row.get("Shop Name", ""))]
+            st.markdown("#### All ammunition transactions for this shop")
+            tx_count = len(shop_sales)
+            qty_total = int(pd.to_numeric(shop_sales.get("Quantity", pd.Series(dtype=float)), errors="coerce").fillna(0).sum())
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Number of sales", f"{tx_count:,}")
+            m2.metric("Ammunition sold", f"{qty_total:,} rounds")
+            m3.metric("Ammunition types", f"{shop_sales['Ammunition Type'].nunique() if 'Ammunition Type' in shop_sales else 0:,}")
+            if not shop_sales.empty:
+                st.dataframe(shop_sales.sort_values("Date", ascending=False) if "Date" in shop_sales else shop_sales, use_container_width=True, hide_index=True)
+            else:
+                st.info("No sales transactions are linked to this shop.")
+
+            if st.button("Open shop verification report", type="primary"):
+                st.session_state.show_shop_report = True
+                st.rerun()
+
+            if st.session_state.show_shop_report and st.session_state.selected_shop == shop_choice:
+                st.markdown("#### Shop verification report")
+                shop_inspections = sorted(
+                    [x.copy() for x in st.session_state.inspections if str(x.get("shop_id", "")) == shop_choice],
+                    key=lambda x: str(x.get("date", ""))
+                )
+                if shop_inspections:
+                    # Derive transaction counts and rounds sold between consecutive inspection dates.
+                    for i, inspection in enumerate(shop_inspections):
+                        current_date = pd.to_datetime(inspection.get("date"), errors="coerce")
+                        previous_date = pd.to_datetime(shop_inspections[i - 1].get("date"), errors="coerce") if i > 0 else pd.NaT
+                        period_sales = shop_sales.copy()
+                        if "Date" in period_sales and pd.notna(current_date):
+                            period_sales = period_sales[period_sales["Date"].notna() & (period_sales["Date"] <= current_date)]
+                            if pd.notna(previous_date):
+                                period_sales = period_sales[period_sales["Date"] > previous_date]
+                        inspection["transaction_count_in_period"] = len(period_sales)
+                        inspection["transaction_rounds_in_period"] = int(
+                            pd.to_numeric(period_sales.get("Quantity", pd.Series(dtype=float)), errors="coerce").fillna(0).sum()
+                        )
+                    report_df = pd.DataFrame(shop_inspections).rename(columns={
+                        "date": "Inspection date", "category": "Stock category", "item_type": "Item / ammunition type",
+                        "opening": "Opening stock", "receipts": "Receipts", "sales": "Sales / transfers out (entered)",
+                        "transaction_count_in_period": "Number of sales since previous inspection",
+                        "transaction_rounds_in_period": "Ammunition sold since previous inspection",
+                        "other_outflows": "Other outflows", "expected_closing": "Expected closing stock",
+                        "physical_closing": "Physical closing stock", "variance": "Variance",
+                    })
+                    show_cols = [c for c in [
+                        "Inspection date", "Stock category", "Item / ammunition type",
+                        "Opening stock", "Receipts", "Sales / transfers out (entered)",
+                        "Number of sales since previous inspection", "Ammunition sold since previous inspection",
+                        "Other outflows", "Expected closing stock", "Physical closing stock", "Variance", "remarks"
+                    ] if c in report_df]
+                    st.dataframe(report_df[show_cols], use_container_width=True, hide_index=True)
+                else:
+                    st.info("No stock inspection entries are available for this shop yet.")
+                st.markdown("##### Transaction summary by ammunition type")
+                if not shop_sales.empty and "Ammunition Type" in shop_sales:
+                    type_summary = shop_sales.groupby("Ammunition Type", dropna=False).agg(
+                        Number_of_sales=("Transaction ID", "count") if "Transaction ID" in shop_sales else ("Quantity", "count"),
+                        Ammunition_sold=("Quantity", "sum"),
+                    ).reset_index()
+                    st.dataframe(type_summary, use_container_width=True, hide_index=True)
+
         with st.form("shop_inspection_form"):
-            st.markdown("##### Stock inspection snapshot")
+            st.markdown("##### Record stock inspection snapshot")
             inspected_on = st.date_input("Inspection date", value=date.today())
             category = st.selectbox("Stock category", ["Ammunition", "Arms"])
             item_type = st.text_input("Bore / ammunition type / arms category")
@@ -468,7 +698,7 @@ elif page == "Shop Management":
             expected = opening + receipts - sales_qty - other_out
             st.session_state.inspections.append({
                 "inspection_id": f"INSP-{len(st.session_state.inspections)+1:04d}",
-                "shop_id": shop_id, "shop_name": str(shop_row.get("Shop Name", "")),
+                "shop_id": shop_choice, "shop_name": str(shop_row.get("Shop Name", "")),
                 "date": str(inspected_on), "category": category, "item_type": item_type,
                 "opening": int(opening), "receipts": int(receipts), "sales": int(sales_qty),
                 "other_outflows": int(other_out), "expected_closing": int(expected),
@@ -477,7 +707,8 @@ elif page == "Shop Management":
             st.success("Inspection snapshot added to this preview session.")
             if physical != expected:
                 st.warning(f"Stock variance detected: {physical - expected:+d}")
-    st.markdown("#### Inspection history")
+
+    st.markdown("#### All shop inspection entries")
     if st.session_state.inspections:
         st.dataframe(pd.DataFrame(st.session_state.inspections), use_container_width=True, hide_index=True)
     else:
@@ -487,16 +718,51 @@ elif page == "Shop Management":
 # ------------------------------ Ammunition Sales -----------------------------
 elif page == "Ammunition Sales":
     st.subheader("Ammunition sale register")
-    if sales.empty:
-        st.info("No sales records found for current filters.")
+    view = sales.copy()
+    shop_values = ["All shops"]
+    if not shops_all.empty and "Shop ID" in shops_all:
+        shop_values += [x for x in safe_series(shops_all, "Shop ID").tolist() if x.strip()]
+    shop_values = list(dict.fromkeys(shop_values))
+    shop_lookup = {}
+    for _, r in shops_all.iterrows():
+        shop_lookup[str(r.get("Shop ID", ""))] = str(r.get("Shop Name", r.get("Shop ID", "")))
+    chosen_shop = st.selectbox(
+        "Select shop",
+        shop_values,
+        format_func=lambda x: "All shops" if x == "All shops" else f"{shop_lookup.get(x, x)} ({x})",
+    )
+    if chosen_shop != "All shops" and "Shop ID" in view:
+        view = view[view["Shop ID"].astype(str) == chosen_shop]
+
+    if "Ammunition Type" in view:
+        types = sorted([x for x in safe_series(view, "Ammunition Type").unique() if x.strip()])
+        chosen_types = st.multiselect("Ammunition type", types, default=types)
+        view = view[safe_series(view, "Ammunition Type").isin(chosen_types)]
+
+    if not view.empty and "Transaction ID" in view:
+        view["Verification Status"] = view["Transaction ID"].astype(str).map(
+            lambda x: verification_display(st.session_state.verifications.get(x, {}))
+        )
+        view["Verification Date"] = view["Transaction ID"].astype(str).map(
+            lambda x: st.session_state.verifications.get(x, {}).get("verified_on", "—")
+        )
+    total_sales = len(view)
+    total_rounds = int(pd.to_numeric(view.get("Quantity", pd.Series(dtype=float)), errors="coerce").fillna(0).sum())
+    m1, m2 = st.columns(2)
+    m1.metric("Number of sales", f"{total_sales:,}")
+    m2.metric("Total ammunition sold", f"{total_rounds:,} rounds")
+
+    st.markdown("#### Ammunition sold by type")
+    if not view.empty and "Ammunition Type" in view:
+        type_summary = view.groupby("Ammunition Type", dropna=False).agg(
+            Number_of_sales=("Transaction ID", "count") if "Transaction ID" in view else ("Quantity", "count"),
+            Ammunition_sold=("Quantity", "sum"),
+        ).reset_index().rename(columns={"Ammunition Type": "Ammunition type", "Number_of_sales": "Number of sales", "Ammunition_sold": "Rounds sold"})
+        st.dataframe(type_summary, use_container_width=True, hide_index=True)
+    if view.empty:
+        st.info("No sales records found for the selected shop and filters.")
     else:
-        view = sales.copy()
-        if "Ammunition Type" in view:
-            types = sorted(view["Ammunition Type"].astype(str).unique())
-            chosen = st.multiselect("Ammunition type", types, default=types)
-            view = view[view["Ammunition Type"].astype(str).isin(chosen)]
-        if "Quantity" in view:
-            st.metric("Total ammunition quantity in view", int(view["Quantity"].sum()))
+        st.markdown("#### Transaction details")
         st.dataframe(view, use_container_width=True, hide_index=True)
         csv_download(view, "ammunition_sales_filtered.csv")
 
@@ -544,21 +810,21 @@ elif page == "Transaction Verification":
                 st.session_state.verifications[txid] = {
                     "status": status, "observed_quantity": int(observed_qty),
                     "remarks": remarks, "thana": thana, "shop": shop,
-                    "transaction_id": txid,
+                    "transaction_id": txid, "verified_on": str(date.today()),
                 }
                 st.success("Saved in this browser session only.")
                 if status == "Discrepancy":
-                    st.info("You can create a linked case in the Discrepancies section.")
+                    st.info("This finding is automatically added to the Discrepancies register.")
 
 
 # ------------------------------ Physical Verification -----------------------
 elif page == "Physical Verification":
     st.subheader("Physical verification")
-    st.caption("Weapon-level workflow preview. Photograph upload is intentionally disabled.")
+    st.caption("Weapon-level verification. Ammunition reconciliation is automatic: physical rounds counted + rounds used are compared with the quantity recorded as per licence.")
     if arms.empty:
         st.info("No arms master records available.")
     else:
-        uins = sorted(safe_series(arms, "UIN").unique())
+        uins = sorted([x for x in safe_series(arms, "UIN").unique() if x.strip()])
         default_uin = st.session_state.selected_uin if st.session_state.selected_uin in uins else (uins[0] if uins else "")
         uin = st.selectbox("Select UIN / licence holder", uins, index=uins.index(default_uin) if default_uin in uins else 0)
         holder_rows = arms[safe_series(arms, "UIN") == uin]
@@ -566,40 +832,72 @@ elif page == "Physical Verification":
             holder = holder_rows.iloc[0]
             st.markdown(f"**{holder.get('Application Name','')}** · {holder.get('Police Station','')} · Beat: {holder.get('beat','—')}")
             weapons = holder_rows.copy()
-            weapon_labels = []
-            for _, r in weapons.iterrows():
-                weapon_labels.append(f"{r.get('Weapon Number','No serial')} | {r.get('Weapon','Weapon type unknown')}")
-            chosen_weapon = st.selectbox("Select individual weapon", weapon_labels)
+            weapon_labels = [f"{r.get('Weapon Number','No serial')} | {r.get('Weapon','Weapon type unknown')}" for _, r in weapons.iterrows()]
+            preferred_key = st.session_state.selected_weapon
+            preferred_idx = next((i for i, (_, r) in enumerate(weapons.iterrows()) if weapon_report_key(r) == preferred_key), 0)
+            chosen_weapon = st.selectbox("Select individual weapon", weapon_labels, index=preferred_idx)
             weapon_idx = weapon_labels.index(chosen_weapon)
             weapon = weapons.iloc[weapon_idx]
-            weapon_key = f"{uin}|{weapon.get('Weapon Number','')}|{weapon.get('Weapon','')}"
+            weapon_key = weapon_report_key(weapon)
             old = st.session_state.physical_reports.get(weapon_key, {})
+
+            st.markdown("#### Ammunition reconciliation")
+            st.caption("Enter all three quantities. The app will mark the verification as Discrepancy when counted rounds + used rounds do not equal the ammunition quantity recorded as per licence.")
+            a1, a2, a3 = st.columns(3)
+            licensed_ammunition = a1.number_input("Ammunition as per licence / record", min_value=0, step=1, value=safe_int(old.get("licensed_ammunition", 0)), key=f"lic_ammo_{hashlib.md5(weapon_key.encode()).hexdigest()}")
+            physical_rounds = a2.number_input("Physical rounds counted", min_value=0, step=1, value=safe_int(old.get("physical_rounds", old.get("ammunition_count", 0))), key=f"physical_rounds_{hashlib.md5(weapon_key.encode()).hexdigest()}")
+            used_rounds = a3.number_input("Rounds used", min_value=0, step=1, value=safe_int(old.get("used_rounds", 0)), key=f"used_rounds_{hashlib.md5(weapon_key.encode()).hexdigest()}")
+            ammunition_checked = st.checkbox("Ammunition quantities checked and entered", value=bool(old.get("ammunition_checked", False)), key=f"ammo_checked_{hashlib.md5(weapon_key.encode()).hexdigest()}")
+            total_accounted = int(physical_rounds + used_rounds)
+            if ammunition_checked:
+                auto_status = "Verified" if total_accounted == int(licensed_ammunition) else "Discrepancy"
+                if auto_status == "Verified":
+                    st.success(f"Automatic result: VERIFIED — {physical_rounds} counted + {used_rounds} used = {total_accounted}; licence record = {licensed_ammunition}.")
+                else:
+                    st.error(f"Automatic result: DISCREPANCY — {physical_rounds} counted + {used_rounds} used = {total_accounted}; licence record = {licensed_ammunition}; difference = {total_accounted - int(licensed_ammunition):+d}.")
+            else:
+                auto_status = "Pending"
+                st.info("Mark the checkbox after entering all three quantities to calculate the automatic verification result.")
+
             with st.form("physical_verification_form"):
-                st.markdown("##### Physical verification findings")
-                bore = st.text_input("Bore", value=old.get("bore", ""))
+                st.markdown("##### Other physical verification findings")
+                bore = st.text_input("Bore", value=old.get("bore", str(weapon.get("Weapon", ""))))
                 last_purchase = st.date_input("Last ammunition purchase date", value=date.fromisoformat(old["last_purchase"]) if old.get("last_purchase") else date.today())
-                ammunition_count = st.number_input("Ammunition found (number)", min_value=0, step=1, value=int(old.get("ammunition_count", 0)))
-                shop_name = st.text_input("Shop name / address", value=old.get("shop_name", ""))
+                shop_options = [""] + (safe_series(shops_all, "Shop Name").tolist() if not shops_all.empty else [])
+                shop_options = list(dict.fromkeys(shop_options))
+                current_shop = old.get("shop_name", "")
+                shop_name = st.selectbox("Ammunition purchase shop", shop_options, index=shop_options.index(current_shop) if current_shop in shop_options else 0)
+                shop_address = st.text_input("Shop address", value=old.get("shop_address", ""))
                 mobile = st.text_input("Contact mobile", value=old.get("mobile", ""))
-                aadhaar_note = st.text_input("Identity reference / Aadhaar (preview field; do not use real data)", value=old.get("identity_reference", ""))
                 out_of_jurisdiction = st.selectbox("Weapon outside jurisdiction?", ["No", "Yes"], index=1 if old.get("out_of_jurisdiction") == "Yes" else 0)
-                result = st.selectbox("Verification result", ["Pending", "Verified", "Discrepancy", "Not Available"], index=["Pending", "Verified", "Discrepancy", "Not Available"].index(old.get("status", "Pending")))
                 remarks = st.text_area("Remarks", value=old.get("remarks", ""))
                 save_report = st.form_submit_button("Save physical verification", type="primary")
             if save_report:
+                if ammunition_checked:
+                    final_status = auto_status
+                else:
+                    final_status = "Pending"
                 st.session_state.physical_reports[weapon_key] = {
                     "uin": uin, "weapon_number": str(weapon.get("Weapon Number", "")),
                     "weapon": str(weapon.get("Weapon", "")), "bore": bore,
-                    "last_purchase": str(last_purchase), "ammunition_count": int(ammunition_count),
-                    "shop_name": shop_name, "mobile": mobile,
-                    "identity_reference": aadhaar_note,
+                    "last_purchase": str(last_purchase), "ammunition_count": int(physical_rounds),
+                    "licensed_ammunition": int(licensed_ammunition), "physical_rounds": int(physical_rounds),
+                    "used_rounds": int(used_rounds), "total_accounted": total_accounted,
+                    "ammunition_checked": bool(ammunition_checked),
+                    "shop_name": shop_name, "shop_address": shop_address, "mobile": mobile,
                     "out_of_jurisdiction": out_of_jurisdiction,
-                    "status": result, "remarks": remarks,
+                    "status": final_status, "verified_on": str(date.today()) if ammunition_checked else "",
+                    "remarks": remarks,
                 }
-                st.success("Physical verification saved in this browser session only.")
+                st.success(f"Physical verification saved. Status: {final_status}.")
+                st.rerun()
+
         st.markdown("#### Verification register")
         if st.session_state.physical_reports:
-            st.dataframe(pd.DataFrame(st.session_state.physical_reports.values()), use_container_width=True, hide_index=True)
+            register = pd.DataFrame(st.session_state.physical_reports.values())
+            if "verified_on" not in register:
+                register["verified_on"] = ""
+            st.dataframe(register, use_container_width=True, hide_index=True)
         else:
             st.info("No physical verification entries recorded yet.")
 
