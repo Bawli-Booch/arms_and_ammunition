@@ -16,21 +16,92 @@ st.set_page_config(
     page_title="Arms Monitoring System",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 # ------------------------------ Styling -------------------------------------
 st.markdown("""
 <style>
-:root { --navy:#142b4a; --blue:#1f5a94; --muted:#64748b; }
-.block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
-[data-testid="stSidebar"] {background: #f4f7fb;}
-[data-testid="stMetric"] {
-  background: #ffffff; border: 1px solid #e5eaf1; padding: 14px 16px;
-  border-radius: 12px;
+:root {
+  --navy:#142b4a; --blue:#1f5a94; --muted:#64748b;
+  color-scheme: light;
 }
-.section-note {color:#64748b;font-size:0.88rem;}
-.smallcaps {text-transform:uppercase;letter-spacing:.08em;color:#64748b;font-size:.72rem;}
+/* Force a consistent light palette so inherited dark-theme white text
+   never appears on white cards, inputs, or page backgrounds. */
+html, body, .stApp, [data-testid="stAppViewContainer"],
+[data-testid="stMain"], [data-testid="stMainBlockContainer"] {
+  background:#f8fafc !important;
+  color:#1e293b !important;
+}
+.stApp, .stApp p, .stApp span, .stApp label, .stApp li,
+.stApp h1, .stApp h2, .stApp h3, .stApp h4,
+.stApp [data-testid="stMarkdownContainer"],
+.stApp [data-testid="stCaptionContainer"],
+.stApp [data-testid="stWidgetLabel"] {
+  color:#1e293b;
+}
+.stApp [data-testid="stCaptionContainer"] {color:#64748b !important;}
+.block-container {padding-top: 1.1rem; padding-bottom: 2rem; max-width: 100%;}
+[data-testid="stSidebar"] {
+  background:#f1f5f9 !important;
+  color:#1e293b !important;
+}
+[data-testid="stSidebar"] * {color:#1e293b !important;}
+[data-testid="stMetric"] {
+  background:#ffffff !important; color:#1e293b !important;
+  border:1px solid #e5eaf1; padding:14px 16px;
+  border-radius:12px; min-width:0; overflow-wrap:anywhere;
+}
+[data-testid="stMetric"] label,
+[data-testid="stMetric"] [data-testid="stMetricLabel"],
+[data-testid="stMetric"] [data-testid="stMetricValue"],
+[data-testid="stMetric"] [data-testid="stMetricDelta"] {
+  color:#1e293b !important;
+}
+.stTextInput input, .stNumberInput input, .stDateInput input,
+.stTimeInput input, .stTextArea textarea,
+[data-baseweb="select"] > div,
+[data-baseweb="input"] > div,
+[data-baseweb="textarea"] {
+  background:#ffffff !important;
+  color:#1e293b !important;
+  border-color:#cbd5e1 !important;
+}
+input, textarea {color:#1e293b !important; caret-color:#1e293b !important;}
+[data-baseweb="select"] *, [data-baseweb="popover"] *,
+[role="listbox"] *, [role="option"] {
+  color:#1e293b !important;
+}
+[data-testid="stDataFrame"], [data-testid="stTable"] {max-width:100%; overflow-x:auto;}
+[data-testid="stPlotlyChart"] {width:100%; max-width:100%; overflow:hidden;}
+.stButton button, .stDownloadButton button {
+  white-space:normal !important;
+  color:#ffffff !important;
+  background:#1f5a94 !important;
+  border:1px solid #1f5a94 !important;
+}
+.stButton button:hover, .stDownloadButton button:hover {
+  background:#174675 !important;
+  border-color:#174675 !important;
+}
+.stButton button p, .stDownloadButton button p {color:#ffffff !important;}
+[data-testid="stAlert"] * {color:inherit;}
+
+@media (max-width: 768px) {
+  .block-container {padding-left: .75rem !important; padding-right: .75rem !important; padding-top: .6rem !important;}
+  [data-testid="stHorizontalBlock"] {flex-wrap:wrap !important; gap:.55rem !important;}
+  [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+    flex: 1 1 100% !important; min-width: 100% !important; width:100% !important;
+  }
+  [data-testid="stMetric"] {padding:10px 12px !important;}
+  [data-testid="stMetricValue"] {font-size:1.35rem !important;}
+  h1 {font-size:1.65rem !important; line-height:1.2 !important;}
+  h2 {font-size:1.35rem !important;}
+  h3 {font-size:1.12rem !important;}
+  [data-testid="stDataFrame"] {font-size:.82rem;}
+  [data-testid="stSidebar"] {width:min(88vw, 340px) !important;}
+  .stButton button, .stDownloadButton button {width:100% !important;}
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -398,7 +469,13 @@ nav = [
     "Transaction Verification", "Physical Verification", "Discrepancies",
     "Approval Queue", "Reports & Audit",
 ]
-st.session_state.page = st.sidebar.radio("NAVIGATION", nav, index=nav.index(st.session_state.page) if st.session_state.page in nav else 0)
+# Main-area navigation remains visible on phones; sidebar is reserved for data filters.
+st.session_state.page = st.selectbox(
+    "खोलें / Open section",
+    nav,
+    index=nav.index(st.session_state.page) if st.session_state.page in nav else 0,
+    key="main_page_navigation",
+)
 page = st.session_state.page
 
 
