@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 from datetime import date
 from pathlib import Path
 
@@ -65,6 +66,192 @@ def load_workbook(file_bytes: bytes):
     return arms, shops, sales
 
 
+
+def norm(value) -> str:
+    """Normalize identifiers/text for conservative comparisons."""
+    return " ".join(str(value or "").strip().casefold().split())
+
+
+def make_case_id(category: str, source: str, reference: str) -> str:
+    raw = "|".join([norm(category), norm(source), norm(reference)])
+    return "DISC-" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10].upper()
+
+
+def build_auto_discrepancies(
+    arms: pd.DataFrame,
+    shops: pd.DataFrame,
+    sales: pd.DataFrame,
+    physical_reports: dict,
+    inspections: list,
+    verifications: dict,
+    submissions: list,
+) -> pd.DataFrame:
+    """Build discrepancy register from source records and workflow findings.
+
+    This deliberately does not create cases from a manual discrepancy-entry form.
+    It compares only fields that actually exist; uncertain weapon matching is
+    not guessed because Sales has no weapon serial number in the supplied schema.
+    """
+    found = []
+
+    def add(category, source, reference, description, *, uin="", weapon="", tx="", shop="", thana="", priority="Normal", evidence=""):
+        case_id = make_case_id(category, source, reference)
+        found.append({
+            "Case ID": case_id, "Category": category, "Source": source,
+            "UIN": str(uin), "Weapon / Type": str(weapon),
+            "Transaction ID": str(tx), "Shop": str(shop), "Thana": str(thana),
+            "Priority": priority, "Finding": description,
+            "Evidence": evidence, "Reference": str(reference),
+        })
+
+    # Build source lookups using the complete, unfiltered workbook.
+    arms_uin = {}
+    if "UIN" in arms.columns:
+        for _, row in arms.iterrows():
+            key = norm(row.get("UIN", ""))
+            if key:
+                arms_uin.setdefault(key, []).append(row)
+    shops_id = {}
+    if "Shop ID" in shops.columns:
+        for _, row in shops.iterrows():
+            key = norm(row.get("Shop ID", ""))
+            if key:
+                shops_id.setdefault(key, []).append(row)
+
+    # 1. Sales transactions: unmatched licence, shop, jurisdiction and data mismatches.
+    if not sales.empty:
+        for idx, row in sales.iterrows():
+            txid = str(row.get("Transaction ID", "")).strip()
+            uin = str(row.get("UIN", "")).strip()
+            shop_id = str(row.get("Shop ID", "")).strip()
+            thana = str(row.get("Thana", "")).strip()
+            name = str(row.get("Name", "")).strip()
+            weapon_type = str(row.get("Weapon Type", "")).strip()
+            tx_ref = txid or f"sales-row-{idx}"
+
+            matches = arms_uin.get(norm(uin), []) if uin else []
+            if uin and not matches:
+                add("Transaction UIN absent from Arms Master", "Ammunition Sales", tx_ref,
+                    f"Transaction {tx_ref} refers to UIN {uin}, which is not present in Arms Master.",
+                    uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                    priority="High", evidence=f"Sales row {idx + 2}; holder={name}; weapon type={weapon_type}")
+            elif matches:
+                # One UIN can legitimately have multiple weapon rows. Compare
+                # licence-holder fields once and compare weapon type against all
+                # weapon rows; do not treat repeated UIN as a duplicate by itself.
+                master = matches[0]
+                master_name = str(master.get("Application Name", "")).strip()
+                master_thana = str(master.get("Police Station", "")).strip()
+                master_weapon_types = sorted({str(m.get("Weapon", "")).strip() for m in matches if str(m.get("Weapon", "")).strip()})
+                if name and master_name and norm(name) != norm(master_name):
+                    add("Transaction holder-name mismatch", "Ammunition Sales vs Arms Master", tx_ref,
+                        f"Transaction holder name '{name}' differs from master name '{master_name}' for UIN {uin}.",
+                        uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                        priority="High", evidence=f"Master={master_name}; transaction={name}")
+                if thana and master_thana and norm(thana) != norm(master_thana):
+                    add("Transaction police-station mismatch", "Ammunition Sales vs Arms Master", tx_ref,
+                        f"Transaction thana '{thana}' differs from Arms Master police station '{master_thana}' for UIN {uin}.",
+                        uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                        priority="High", evidence=f"Master thana={master_thana}; transaction thana={thana}")
+                if weapon_type and master_weapon_types and not any(norm(weapon_type) == norm(x) for x in master_weapon_types):
+                    add("Transaction weapon-type mismatch", "Ammunition Sales vs Arms Master", tx_ref,
+                        f"Transaction weapon type '{weapon_type}' does not match any weapon description recorded for UIN {uin}; verify the weapon assignment.",
+                        uin=uin, weapon=weapon_type, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                        priority="Normal", evidence=f"Master weapon descriptions={'; '.join(master_weapon_types)}; transaction weapon type={weapon_type}")
+
+            shop_matches = shops_id.get(norm(shop_id), []) if shop_id else []
+            if shop_id and not shop_matches:
+                add("Transaction shop absent from Shop Master", "Ammunition Sales", tx_ref,
+                    f"Transaction {tx_ref} refers to Shop ID {shop_id}, which is not present in Shop Master.",
+                    uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                    priority="High", evidence=f"Sales row {idx + 2}; Shop ID={shop_id}")
+            elif len(shop_matches) > 1:
+                add("Duplicate Shop ID in Shop Master", "Shop Master + Ammunition Sales", shop_id,
+                    f"Shop ID {shop_id} appears more than once in Shop Master.",
+                    uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                    priority="High", evidence=f"Matching Shop Master rows={len(shop_matches)}")
+            elif shop_matches:
+                shop_row = shop_matches[0]
+                shop_district = str(shop_row.get("District ID", "")).strip()
+                holder_districts = sorted({str(m.get("District ID", "")).strip() for m in matches if str(m.get("District ID", "")).strip()})
+                if shop_district and holder_districts and all(norm(d) != norm(shop_district) for d in holder_districts):
+                    add("Out-of-district licence holder sale", "Ammunition Sales vs Arms Master + Shop Master", tx_ref,
+                        f"Shop {row.get('Shop Name', shop_id)} is in district '{shop_district}', while licence UIN {uin} is registered in district(s) {', '.join(holder_districts)}.",
+                        uin=uin, tx=txid, shop=str(row.get("Shop Name", shop_id)), thana=thana,
+                        priority="High", evidence=f"Licence holder District ID={'; '.join(holder_districts)}; Shop District ID={shop_district}")
+
+        # Duplicate transaction IDs are data-integrity findings.
+        if "Transaction ID" in sales.columns:
+            txids = sales["Transaction ID"].astype(str).str.strip()
+            dupes = txids[(txids != "") & txids.duplicated(keep=False)]
+            for txid in sorted(dupes.unique()):
+                add("Duplicate Transaction ID", "Ammunition Sales", txid,
+                    f"Transaction ID {txid} occurs {int((txids == txid).sum())} times in Sales.",
+                    tx=txid, priority="High", evidence="Duplicate transaction identifier in source sheet.")
+
+    # 2. Field verification: discrepancy results are surfaced automatically.
+    for key, report in (physical_reports or {}).items():
+        result = str(report.get("status", "")).strip()
+        if result == "Discrepancy":
+            uin = str(report.get("uin", ""))
+            weapon = str(report.get("weapon_number", "") or report.get("weapon", ""))
+            add("Physical verification mismatch", "Physical Verification", key,
+                f"Field verification for UIN {uin} / weapon {weapon} was marked Discrepancy.",
+                uin=uin, weapon=weapon, priority="High", evidence=str(report.get("remarks", "")))
+        if report.get("out_of_jurisdiction") == "Yes":
+            uin = str(report.get("uin", ""))
+            weapon = str(report.get("weapon_number", "") or report.get("weapon", ""))
+            add("Weapon outside assigned jurisdiction", "Physical Verification", key,
+                f"Physical verification reports UIN {uin} / weapon {weapon} outside the assigned jurisdiction.",
+                uin=uin, weapon=weapon, priority="High", evidence=str(report.get("remarks", "")))
+
+    # 3. Stock variances: generated from saved inspection snapshots, not manually entered cases.
+    for inspection in inspections or []:
+        variance = int(inspection.get("variance", 0) or 0)
+        if variance != 0:
+            ref = str(inspection.get("inspection_id", ""))
+            add("Shop stock mismatch", "Shop Inspection", ref,
+                f"Shop {inspection.get('shop_name', inspection.get('shop_id', ''))}: physical closing stock differs from calculated closing stock by {variance:+d}.",
+                shop=str(inspection.get("shop_name", inspection.get("shop_id", ""))),
+                priority="High", evidence=f"Expected closing={inspection.get('expected_closing')}; physical closing={inspection.get('physical_closing')}; category={inspection.get('category')}; item={inspection.get('item_type')}")
+
+    # 4. A transaction marked discrepant / quantity mismatch during verification.
+    sales_by_id = {}
+    if "Transaction ID" in sales.columns:
+        sales_by_id = {str(r.get("Transaction ID", "")).strip(): r for _, r in sales.iterrows()}
+    for txid, verification in (verifications or {}).items():
+        if verification.get("status") == "Discrepancy":
+            row = sales_by_id.get(str(txid), {})
+            add("Transaction verification discrepancy", "Transaction Verification", txid,
+                f"Transaction {txid} was marked Discrepancy during verification.",
+                uin=str(row.get("UIN", "")) if hasattr(row, "get") else "",
+                tx=str(txid), shop=str(row.get("Shop Name", "")) if hasattr(row, "get") else "",
+                thana=str(row.get("Thana", "")) if hasattr(row, "get") else "",
+                priority="High", evidence=str(verification.get("remarks", "")))
+        elif txid in sales_by_id and verification.get("observed_quantity") is not None:
+            expected = pd.to_numeric(sales_by_id[txid].get("Quantity", 0), errors="coerce")
+            observed = pd.to_numeric(verification.get("observed_quantity"), errors="coerce")
+            if pd.notna(expected) and pd.notna(observed) and float(expected) != float(observed):
+                row = sales_by_id[txid]
+                add("Verified quantity differs from transaction", "Transaction Verification", txid,
+                    f"Transaction {txid}: source quantity {int(expected)} differs from verified quantity {int(observed)}.",
+                    uin=str(row.get("UIN", "")), tx=str(txid), shop=str(row.get("Shop Name", "")),
+                    thana=str(row.get("Thana", "")), priority="High",
+                    evidence=str(verification.get("remarks", "")))
+
+    # 5. Proposed new weapons from field officers become auto-listed for approval review.
+    for proposal in submissions or []:
+        ref = str(proposal.get("Proposal ID", ""))
+        add("New weapon reported; master inclusion pending", "Field Proposal", ref,
+            f"A new weapon / licence proposal for UIN {proposal.get('UIN', '')} was submitted and is awaiting approval.",
+            uin=str(proposal.get("UIN", "")), weapon=str(proposal.get("Weapon Number", "")),
+            thana=str(proposal.get("Police Station", "")), priority="Normal",
+            evidence=str(proposal.get("Note", "")))
+
+    if not found:
+        return empty_df(["Case ID", "Category", "Source", "UIN", "Weapon / Type", "Transaction ID", "Shop", "Thana", "Priority", "Finding", "Evidence", "Reference"])
+    return pd.DataFrame(found).drop_duplicates(subset=["Case ID"]).sort_values(["Priority", "Category"], ascending=[True, True]).reset_index(drop=True)
+
 def status_badge(status: str):
     color = {
         "Verified": "🟢", "Pending": "🟡", "Discrepancy": "🔴",
@@ -88,7 +275,7 @@ defaults = {
     "verifications": {},
     "physical_reports": {},
     "inspections": [],
-    "discrepancies": [],
+    "case_updates": {},
     "submissions": [],
     "approval_log": [],
     "selected_uin": "",
@@ -160,8 +347,8 @@ if isinstance(date_range, (tuple, list)) and len(date_range) == 2 and "Date" in 
     sales = sales[sales["Date"].dt.date.between(date_range[0], date_range[1])]
 
 if st.sidebar.button("Reset demo session", use_container_width=True):
-    for k in ["verifications", "physical_reports", "inspections", "discrepancies", "submissions", "approval_log"]:
-        st.session_state[k] = {} if k in ["verifications", "physical_reports"] else []
+    for k in ["verifications", "physical_reports", "inspections", "case_updates", "submissions", "approval_log"]:
+        st.session_state[k] = {} if k in ["verifications", "physical_reports", "case_updates"] else []
     st.rerun()
 
 st.sidebar.divider()
@@ -195,7 +382,8 @@ if page == "Dashboard":
     st.subheader("District overview")
     verified_ids = {k for k, v in st.session_state.verifications.items() if v.get("status") == "Verified"}
     pending_tx = max(len(sales) - sum(str(x) in verified_ids for x in safe_series(sales, "Transaction ID")), 0)
-    open_cases = sum(1 for x in st.session_state.discrepancies if x.get("status") not in ["Resolved", "Closed"])
+    auto_cases = build_auto_discrepancies(arms_all, shops_all, sales_all, st.session_state.physical_reports, st.session_state.inspections, st.session_state.verifications, st.session_state.submissions)
+    open_cases = sum(1 for _, x in auto_cases.iterrows() if st.session_state.case_updates.get(x["Case ID"], {}).get("Status", "Open") not in ["Resolved", "Closed"])
     k = st.columns(4)
     k[0].metric("Registered weapons / licence rows", f"{len(arms):,}")
     k[1].metric("Shops", f"{len(shops):,}")
@@ -418,48 +606,64 @@ elif page == "Physical Verification":
 
 # ------------------------------ Discrepancies -------------------------------
 elif page == "Discrepancies":
-    st.subheader("Central discrepancy register")
-    st.caption("Single case register for issues discovered from transactions, physical verification and shop inspections.")
-    with st.form("new_discrepancy_form"):
-        c1, c2 = st.columns(2)
-        category = c1.selectbox("Discrepancy category", [
-            "New weapon found in field", "Transaction weapon not in master",
-            "Ammunition transaction mismatch", "Shop stock mismatch",
-            "Out-of-district licence sale", "District weapon missing from master",
-            "Other",
-        ])
-        source = c2.selectbox("Detected from", ["Physical verification", "Ammunition transaction", "Shop inspection", "Master data review", "Other"])
-        linked_ref = st.text_input("Linked UIN / weapon / transaction / shop ID")
-        assigned_to = st.text_input("Assigned authority / officer")
-        priority = st.selectbox("Priority", ["Normal", "High", "Urgent"])
-        description = st.text_area("Issue details / evidence summary")
-        create_case = st.form_submit_button("Create discrepancy case", type="primary")
-    if create_case:
-        case_id = f"DISC-{len(st.session_state.discrepancies)+1:05d}"
-        st.session_state.discrepancies.append({
-            "Case ID": case_id, "Category": category, "Source": source,
-            "Linked reference": linked_ref, "Assigned to": assigned_to,
-            "Priority": priority, "Description": description,
-            "Status": "Open", "Created": str(date.today()), "Resolution": "",
-        })
-        st.success(f"Case {case_id} created in this preview session.")
-    if st.session_state.discrepancies:
-        cases = pd.DataFrame(st.session_state.discrepancies)
-        st.dataframe(cases, use_container_width=True, hide_index=True)
-        case_ids = cases["Case ID"].tolist()
-        chosen_case = st.selectbox("Update case status", case_ids)
-        selected_case = next(x for x in st.session_state.discrepancies if x["Case ID"] == chosen_case)
-        with st.form("update_discrepancy_form"):
-            new_status = st.selectbox("Status", ["Open", "Under Review", "Resolved", "Closed"])
-            resolution = st.text_area("Action taken / resolution remarks", value=selected_case.get("Resolution", ""))
-            update = st.form_submit_button("Update case")
+    st.subheader("Automatically detected discrepancy register")
+    st.caption("Cases are generated by comparing Arms Master, Shop Master, Sales, transaction verification, physical verification and inspection findings. No manual case creation is required.")
+
+    cases = build_auto_discrepancies(
+        arms_all, shops_all, sales_all,
+        st.session_state.physical_reports,
+        st.session_state.inspections,
+        st.session_state.verifications,
+        st.session_state.submissions,
+    )
+    if not cases.empty:
+        cases["Status"] = cases["Case ID"].map(lambda x: st.session_state.case_updates.get(x, {}).get("Status", "Open"))
+        cases["Assigned To"] = cases["Case ID"].map(lambda x: st.session_state.case_updates.get(x, {}).get("Assigned To", ""))
+        cases["Action / Resolution"] = cases["Case ID"].map(lambda x: st.session_state.case_updates.get(x, {}).get("Resolution", ""))
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Detected findings", len(cases))
+        c2.metric("Open", int((cases["Status"] == "Open").sum()))
+        c3.metric("Under Review", int((cases["Status"] == "Under Review").sum()))
+        c4.metric("Resolved / Closed", int(cases["Status"].isin(["Resolved", "Closed"]).sum()))
+
+        categories = ["All"] + sorted(cases["Category"].dropna().unique().tolist())
+        f1, f2 = st.columns(2)
+        category_filter = f1.selectbox("Finding category", categories)
+        status_filter = f2.multiselect("Status", ["Open", "Under Review", "Resolved", "Closed"], default=["Open", "Under Review", "Resolved", "Closed"])
+        shown = cases.copy()
+        if category_filter != "All":
+            shown = shown[shown["Category"] == category_filter]
+        if status_filter:
+            shown = shown[shown["Status"].isin(status_filter)]
+        display_cols = ["Case ID", "Category", "Source", "UIN", "Weapon / Type", "Transaction ID", "Shop", "Thana", "Priority", "Status", "Finding"]
+        st.dataframe(shown[display_cols], use_container_width=True, hide_index=True)
+
+        st.markdown("#### Review / assign detected finding")
+        chosen_case = st.selectbox("Select detected case", cases["Case ID"].tolist(), format_func=lambda x: f"{x} — {cases.loc[cases['Case ID'] == x, 'Category'].iloc[0]}")
+        selected = cases[cases["Case ID"] == chosen_case].iloc[0]
+        st.info(selected["Finding"])
+        with st.form("update_auto_discrepancy_form"):
+            current = st.session_state.case_updates.get(chosen_case, {})
+            new_status = st.selectbox("Status", ["Open", "Under Review", "Resolved", "Closed"], index=["Open", "Under Review", "Resolved", "Closed"].index(current.get("Status", "Open")))
+            assigned_to = st.text_input("Assigned authority / officer", value=current.get("Assigned To", ""))
+            resolution = st.text_area("Action taken / resolution remarks", value=current.get("Resolution", ""))
+            update = st.form_submit_button("Save review update", type="primary")
         if update:
-            selected_case["Status"] = new_status
-            selected_case["Resolution"] = resolution
-            st.success("Case updated in this browser session.")
-        csv_download(pd.DataFrame(st.session_state.discrepancies), "discrepancy_register.csv")
+            st.session_state.case_updates[chosen_case] = {
+                "Status": new_status, "Assigned To": assigned_to,
+                "Resolution": resolution, "Updated": str(date.today()),
+            }
+            st.success("Review update saved for this preview session.")
+            st.rerun()
+
+        st.markdown("#### Supporting evidence")
+        evidence_cols = ["Case ID", "Evidence", "Reference"]
+        st.dataframe(cases.loc[cases["Case ID"] == chosen_case, evidence_cols], use_container_width=True, hide_index=True)
+        csv_download(cases, "automatically_detected_discrepancies.csv", "Download detected discrepancy register")
     else:
-        st.info("No discrepancy cases have been entered in this session.")
+        st.success("No discrepancies detected in the currently loaded source records and verification findings.")
+        st.caption("The register refreshes automatically when the workbook is loaded or verification / inspection findings are saved.")
 
 
 # ------------------------------ Approval Queue -------------------------------
